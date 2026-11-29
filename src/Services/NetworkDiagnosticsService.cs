@@ -232,8 +232,10 @@ public sealed class NetworkDiagnosticsService
                     Status = pgStatus.IsProcessRunning ? (pgStatus.IsTunnelUp ? "PASS" : "WARN") : "WARN",
                     Detail = pgStatus.IsProcessRunning
                         ? (pgStatus.IsTunnelUp
-                            ? $"xPrivacyGuard is running (PID {pgStatus.ProcessId}) and MASQUE tunnel is UP ({pgStatus.TunnelIp})."
-                            : $"xPrivacyGuard is running (PID {pgStatus.ProcessId}) but tunnel is disconnected. If Fail-Closed Kill Switch (WFP) is enabled, it may block non-tunnel traffic.")
+                            ? $"xPrivacyGuard is running (PID {pgStatus.ProcessId}) and {(!string.IsNullOrWhiteSpace(pgStatus.Carrier) ? pgStatus.Carrier : "MASQUE")} tunnel is UP ({pgStatus.TunnelIp})."
+                            : pgStatus.IsConnecting
+                                ? $"xPrivacyGuard is running (PID {pgStatus.ProcessId}) and actively connecting: {(string.IsNullOrWhiteSpace(pgStatus.StatusMessage) ? pgStatus.TunnelState : pgStatus.StatusMessage)}."
+                                : $"xPrivacyGuard is running (PID {pgStatus.ProcessId}) but tunnel is {pgStatus.TunnelState}. If Fail-Closed Kill Switch (WFP) is enabled, it may block non-tunnel traffic.")
                         : "xPrivacyGuard is NOT running. If a stale WFP Kill Switch filter remained active, restart xPrivacyGuard or toggle its Kill Switch."
                 });
             }

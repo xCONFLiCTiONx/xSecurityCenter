@@ -42,7 +42,7 @@
               </Grid.ColumnDefinitions>
               <Ellipse x:Name="DrawerStatusDot" Grid.Column="0" Width="8" Height="8" Fill="{StaticResource Accent}" VerticalAlignment="Center" Margin="0,0,9,0"/>
               <TextBlock x:Name="DrawerStatusText" Grid.Column="1" Text="Starting..." FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-              <TextBlock Text="BG" Grid.Column="2" FontSize="10" FontWeight="Bold" Foreground="{StaticResource Accent}" VerticalAlignment="Center" Margin="6,0,0,0"/>
+              <TextBlock Text="LIVE" Grid.Column="2" FontSize="10" FontWeight="Bold" Foreground="{StaticResource Accent}" VerticalAlignment="Center" Margin="6,0,0,0"/>
             </Grid>
           </Border>
 
