@@ -1,3 +1,4 @@
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text.RegularExpressions;
@@ -110,6 +111,9 @@ public sealed class MicrosoftCatalogService
 
                 if (found.Count > 0)
                 {
+                    foreach (var c in found.Where(f => f.IsNewerThanInstalled && f.SizeBytes > 0 && f.SizeBytes <= SmallPackageAnalysisLimit))
+                        await AnalyzeSmallPackageAsync(c, target.Device, log, ct);
+
                     lock (lockObj)
                     {
                         results.AddRange(found);
@@ -211,6 +215,74 @@ public sealed class MicrosoftCatalogService
             log?.Invoke($"[MS Catalog] {device.DisplayName} ({hwidQuery}): found {list.Count} WHQL version(s) (latest {list[0].Version}).");
 
         return list;
+    }
+
+    // Packages this small are typically INF+CAT only (metadata/registration); inspect them before advertising.
+    private const long SmallPackageAnalysisLimit = 512 * 1024;
+
+    /// <summary>
+    /// Downloads a small catalog CAB, expands it and inspects the applicable INF section. If the package
+    /// has no effective install operations it is marked informational/non-actionable and not offered as an upgrade.
+    /// Failures leave the candidate unchanged (install-time verification still applies).
+    /// </summary>
+    private async Task AnalyzeSmallPackageAsync(DriverUpdateCandidate cand, DriverDevice device, Action<string>? log, CancellationToken ct)
+    {
+        string? tmp = null;
+        try
+        {
+            var cabUrl = await ResolveCabDownloadUrlAsync(cand.CatalogUpdateGuid, ct);
+            if (string.IsNullOrWhiteSpace(cabUrl)) return;
+
+            tmp = Path.Combine(Path.GetTempPath(), "xDriverUpdater-Analyze", Guid.NewGuid().ToString("N")[..8]);
+            Directory.CreateDirectory(tmp);
+            var cabPath = Path.Combine(tmp, "pkg.cab");
+            var bytes = await Http.GetByteArrayAsync(cabUrl, ct);
+            await File.WriteAllBytesAsync(cabPath, bytes, ct);
+
+            var extractDir = Path.Combine(tmp, "x");
+            Directory.CreateDirectory(extractDir);
+            var psi = new System.Diagnostics.ProcessStartInfo("expand.exe", $"\"{cabPath}\" -F:* \"{extractDir}\"")
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            using (var p = System.Diagnostics.Process.Start(psi))
+            {
+                if (p == null) return;
+                await p.WaitForExitAsync(ct);
+                if (p.ExitCode != 0) return;
+            }
+
+            var ids = device.HardwareIds.Concat(new[] { device.HardwareId }).Where(h => !string.IsNullOrWhiteSpace(h));
+            var analysis = InfPackageAnalyzer.AnalyzeFolder(extractDir, ids);
+            cand.AnalysisSummary = analysis.Summary;
+            if (analysis.Class == InfPackageClass.NoOpMetadata)
+            {
+                cand.IsActionable = false;
+                cand.IsNewerThanInstalled = false;
+                cand.MatchScore = 20;
+                cand.ReleaseNotes += $"\nINFORMATIONAL / NON-ACTIONABLE: {analysis.Summary}\nInstalled driver: {device.DriverVersion} ({device.InfName}).";
+                log?.Invoke($"[MS Catalog] {device.DisplayName}: {cand.Version} is a metadata-only package - marked informational. {analysis.Summary}");
+            }
+            else if (analysis.Class == InfPackageClass.NotApplicable)
+            {
+                cand.IsActionable = false;
+                cand.IsNewerThanInstalled = false;
+                cand.MatchScore = 10;
+                cand.ReleaseNotes += $"\nNOT APPLICABLE: {analysis.Summary}";
+            }
+            else
+            {
+                cand.ReleaseNotes += $"\nPackage analysis: {analysis.Summary}";
+            }
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"[MS Catalog] Package analysis skipped for {cand.Version}: {ex.Message}");
+        }
+        finally
+        {
+            if (tmp != null) try { Directory.Delete(tmp, true); } catch { }
+        }
     }
 
     /// <summary>

@@ -68,11 +68,15 @@ public sealed class DriverUpdateCandidate
     public string CatalogUpdateGuid { get; set; } = "";
     public bool IsNewerThanInstalled { get; set; } = true;
 
+    /// <summary>False when package analysis found no effective install operations (metadata-only package).</summary>
+    public bool IsActionable { get; set; } = true;
+    public string AnalysisSummary { get; set; } = "";
+
     public string PickerLabel
     {
         get
         {
-            var tag = IsNewerThanInstalled ? "" : " [Older/Rollback]";
+            var tag = !IsActionable ? " [Informational]" : IsNewerThanInstalled ? "" : " [Older/Rollback]";
             var ch = string.IsNullOrWhiteSpace(Channel) ? "" : $" • {Channel.ToUpperInvariant()}";
             var dt = ReleaseDate.HasValue ? $" ({ReleaseDate.Value:yyyy-MM-dd})" : "";
             return $"v{Version}{ch}{dt}{tag}";

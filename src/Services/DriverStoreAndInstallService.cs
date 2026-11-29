@@ -513,6 +513,19 @@ exit $code
             .Distinct()
             .ToList();
 
+        // Structured INF analysis: a hardware-ID match alone is not proof of a useful driver update.
+        if (deviceHwids.Count > 0)
+        {
+            var analysis = InfPackageAnalyzer.AnalyzeFolder(folderPath, deviceHwids);
+            log?.Invoke($"[Verify:INF] {analysis.Summary}");
+            if (analysis.Class == InfPackageClass.NoOpMetadata)
+                return (false, $"Not installed - informational/non-actionable package. {analysis.Summary}");
+            if (analysis.Class == InfPackageClass.NotApplicable)
+                return (false, $"Pre-install INF verification failed: {analysis.Summary}");
+            if (analysis.Class == InfPackageClass.ManualReview)
+                log?.Invoke("[Verify:INF] Warning: effective install operations could not be established; proceeding only because the package ships a payload or dependencies.");
+        }
+
         bool anyHwidMatch = false;
         bool anyDateOk = false;
         DateTime? newestInfDate = null;
