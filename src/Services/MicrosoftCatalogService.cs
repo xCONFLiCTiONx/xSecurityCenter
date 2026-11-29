@@ -263,6 +263,14 @@ public sealed class MicrosoftCatalogService
                 cand.ReleaseNotes += $"\nINFORMATIONAL / NON-ACTIONABLE: {analysis.Summary}\nInstalled driver: {device.DriverVersion} ({device.InfName}).";
                 log?.Invoke($"[MS Catalog] {device.DisplayName}: {cand.Version} is a metadata-only package - marked informational. {analysis.Summary}");
             }
+            else if (analysis.Class == InfPackageClass.ManualReview)
+            {
+                cand.IsActionable = false;
+                cand.IsNewerThanInstalled = false;
+                cand.MatchScore = 30;
+                cand.ReleaseNotes += $"\nMANUAL REVIEW REQUIRED: {analysis.Summary}\nInstalled driver: {device.DriverVersion} ({device.InfName}).";
+                log?.Invoke($"[MS Catalog] {device.DisplayName}: {cand.Version} requires manual review - not marked as automatic upgrade. {analysis.Summary}");
+            }
             else if (analysis.Class == InfPackageClass.NotApplicable)
             {
                 cand.IsActionable = false;

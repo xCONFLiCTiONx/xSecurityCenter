@@ -464,7 +464,7 @@ public partial class MainWindow : Window
                 if (dev != null)
                 {
                     dev.AvailableUpdates.Add(u);
-                    if (u.IsNewerThanInstalled && !dev.HasProblem)
+                    if (u.IsNewerThanInstalled && u.IsActionable && !dev.HasProblem)
                         dev.HealthStatus = DriverHealthStatus.UpdateAvailable;
                 }
             }
@@ -537,7 +537,7 @@ public partial class MainWindow : Window
             q = q.Where(u => u.SourceKind == UpdateSourceKind.CustomRepository);
 
         if (!includeOlder)
-            q = q.Where(u => u.IsNewerThanInstalled);
+            q = q.Where(u => u.IsNewerThanInstalled && u.IsActionable);
 
         // Group into 1 row per device, with all available versions sorted newest-first in the dropdown!
         _updateGroups = q
@@ -562,7 +562,7 @@ public partial class MainWindow : Window
                     InstalledVersion = first.InstalledVersion,
                     Versions = orderedVersions,
                     SelectedVersion = first,
-                    IsSelected = first.IsNewerThanInstalled && !isPinned
+                    IsSelected = first.IsNewerThanInstalled && first.IsActionable && !isPinned
                 };
             })
             .OrderByDescending(g => g.HasNewerVersion)
@@ -592,7 +592,7 @@ public partial class MainWindow : Window
         }
 
         bool isPinned = !string.IsNullOrWhiteSpace(g.DeviceId) && _settings.PinnedDevices.ContainsKey(g.DeviceId);
-        var actionTag = u.IsNewerThanInstalled ? "Upgrade" : "Pin / Rollback";
+        var actionTag = !u.IsActionable ? "Informational / Manual Review" : u.IsNewerThanInstalled ? "Upgrade" : "Pin / Rollback";
         SelectedUpdateTitle.Text = $"{g.DeviceName}  —  {g.InstalledVersion} → v{u.Version} ({actionTag} • {g.Versions.Count} version(s) available)";
         SelectedUpdateDetail.Text = $"Package: {u.Title}  •  Source: {u.SourceLabel}  •  Channel: {u.Channel.ToUpperInvariant()}  •  Date: {u.ReleaseDateText}\n{u.ReleaseNotes}";
         OpenUpdateUrlBtn.IsEnabled = !string.IsNullOrWhiteSpace(u.DownloadUrl);

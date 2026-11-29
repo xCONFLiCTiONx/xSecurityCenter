@@ -107,7 +107,7 @@ public sealed class SilentDriverUpdateService
 
             // 3. Pick the single highest-ranked newer candidate per device
             var newerCandidates = discovered
-                .Where(u => u.IsNewerThanInstalled)
+                .Where(u => u.IsNewerThanInstalled && u.IsActionable)
                 .GroupBy(u => string.IsNullOrWhiteSpace(u.DeviceId) ? u.DeviceName : u.DeviceId, StringComparer.OrdinalIgnoreCase)
                 .Select(grp => grp
                     .OrderByDescending(v => DirectManufacturerService.ParseComparableVersion(v.Version))

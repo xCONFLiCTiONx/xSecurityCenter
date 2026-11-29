@@ -92,7 +92,11 @@ public static class InfPackageAnalyzer
         {
             var id = r.Trim();
             set.Add(id);
-            // Derive the shorter Windows-defined forms (VEN&DEV[&SUBSYS][&REV]) used for INF matching.
+            // Derive the shorter Windows-defined forms (VEN&DEV&SUBSYS and VEN&DEV) used for INF matching.
+            var subsys = Regex.Match(id, @"^(?<bus>[A-Z]+)\\(?<ven>(?:VEN|VID)_[0-9A-F]{4})&(?<dev>(?:DEV|PID)_[0-9A-F]{4})&(?<sub>SUBSYS_[0-9A-F]{8})", RegexOptions.IgnoreCase);
+            if (subsys.Success)
+                set.Add($"{subsys.Groups["bus"].Value}\\{subsys.Groups["ven"].Value}&{subsys.Groups["dev"].Value}&{subsys.Groups["sub"].Value}");
+
             var m = Regex.Match(id, @"^(?<bus>[A-Z]+)\\(?<ven>(?:VEN|VID)_[0-9A-F]{4})&(?<dev>(?:DEV|PID)_[0-9A-F]{4})", RegexOptions.IgnoreCase);
             if (m.Success)
                 set.Add($"{m.Groups["bus"].Value}\\{m.Groups["ven"].Value}&{m.Groups["dev"].Value}");
@@ -105,7 +109,8 @@ public static class InfPackageAnalyzer
         var sections = ParseSections(infPath);
         var result = new InfPackageAnalysis { MatchedInf = Path.GetFileName(infPath) };
 
-        var sourceFiles = GetLines(sections, "SourceDisksFiles").Count;
+        var sourceFiles = GetLines(sections, "SourceDisksFiles").Count
+            + GetLines(sections, "SourceDisksFiles.amd64").Count;
         if (!sections.TryGetValue("Manufacturer", out var mfgLines))
         {
             result.Summary = "INF has no [Manufacturer] section.";
@@ -201,7 +206,19 @@ public static class InfPackageAnalyzer
         sb.Append(r.EffectiveOperations.Count > 0
             ? $"Effective operations: {string.Join(", ", r.EffectiveOperations.Take(6))}. "
             : "Package analysis: no active registry changes, file copies, or named service installation. ");
-        sb.Append(payload.Count > 0 ? $"Payload files: {payload.Count}. " : "No driver payload files in the package. ");
+        if (payload.Count > 0)
+        {
+            var extSummary = string.Join(", ", payload
+                .GroupBy(f => string.IsNullOrEmpty(Path.GetExtension(f)) ? "(no ext)" : Path.GetExtension(f).ToLowerInvariant())
+                .OrderByDescending(g => g.Count())
+                .Take(4)
+                .Select(g => $"{g.Key}: {g.Count()}"));
+            sb.Append($"Payload files: {payload.Count} ({extSummary}). ");
+        }
+        else
+        {
+            sb.Append("No driver payload files in the package. ");
+        }
         if (r.Dependencies.Count > 0) sb.Append($"Dependencies: {string.Join(", ", r.Dependencies)}. ");
         sb.Append(r.Class switch
         {
@@ -233,6 +250,11 @@ public static class InfPackageAnalyzer
             if (key.Equals("DelService", StringComparison.OrdinalIgnoreCase))
             {
                 if (parts.Count > 0 && !string.IsNullOrWhiteSpace(parts[0])) ops.Add($"DelService {parts[0]}");
+                continue;
+            }
+            if (key.Equals("AddSoftware", StringComparison.OrdinalIgnoreCase) || key.Equals("AddComponent", StringComparison.OrdinalIgnoreCase))
+            {
+                if (parts.Count > 0 && !string.IsNullOrWhiteSpace(parts[0])) ops.Add($"{key} {parts[0]}");
                 continue;
             }
             if (key.Equals("Include", StringComparison.OrdinalIgnoreCase) || key.Equals("Needs", StringComparison.OrdinalIgnoreCase))

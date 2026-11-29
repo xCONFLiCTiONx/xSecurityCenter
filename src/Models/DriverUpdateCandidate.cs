@@ -129,5 +129,5 @@ public sealed class DeviceUpdateGroup : System.ComponentModel.INotifyPropertyCha
     public string SizeText => SelectedVersion?.SizeText ?? "—";
     public string InstallerType => SelectedVersion?.InstallerType ?? "—";
     public string VersionCountText => $"{Versions.Count} ver{(Versions.Count == 1 ? "" : "s")}";
-    public bool HasNewerVersion => Versions.Any(v => v.IsNewerThanInstalled);
+    public bool HasNewerVersion => Versions.Any(v => v.IsNewerThanInstalled && v.IsActionable);
 }
