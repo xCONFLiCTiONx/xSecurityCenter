@@ -52,6 +52,7 @@ public static class SecurityStartupManager
                         <LogonTrigger>
                           <Enabled>true</Enabled>
                           <UserId>{SecurityElement.Escape(userId)}</UserId>
+                          <Delay>PT10S</Delay>
                         </LogonTrigger>
                       </Triggers>
                       <Principals>

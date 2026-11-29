@@ -75,6 +75,10 @@ public partial class MainWindow : Window
     private bool _initialCheckDone;
     private bool _startupInitStarted;
     private bool _isResolvingIssue;
+    private bool _isWatchdogRunning;
+    private int _consecutiveOfflineTicks;
+    private bool _offlineAlertSentForCurrentOutage;
+    private DateTime _connectivityGraceUntilUtc;
     private long _activeMalwareThreats;
     private string _primaryResolveAction = "";
     private bool? _lastOnlineState;
@@ -112,6 +116,12 @@ public partial class MainWindow : Window
     public MainWindow(bool startMinimized = false)
     {
         _startMinimized = startMinimized;
+        // Grant a startup/boot grace window so VPN (xPrivacyGuard) and NIC/DHCP can finish connecting
+        // after reboot or logon without flashing false "Network Offline" alerts.
+        bool isRecentBoot = Environment.TickCount64 < 180_000;
+        var graceSeconds = (isRecentBoot || startMinimized) ? 90 : 30;
+        _connectivityGraceUntilUtc = DateTime.UtcNow.AddSeconds(graceSeconds);
+
         _suppressPowerUiEvents = true;
         _settings = _configStore.Load();
         _powerInspector = new PowerHardwareInspector(_powerCfg);
@@ -126,8 +136,25 @@ public partial class MainWindow : Window
         _monitorTimer.Tick += async (_, _) => await RefreshLiveMonitorAsync();
         _watchdogTimer.Tick += async (_, _) => await RunBackgroundWatchdogTickAsync();
         _driveTimer.Tick += async (_, _) => await RefreshDrivesAsync(fromBackground: true);
+        SystemEvents.PowerModeChanged += SystemEvents_PowerModeChanged;
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
+    }
+
+    private void SystemEvents_PowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Resume)
+        {
+            // Give network & VPN time to reconnect after sleep/hibernate without false alerts.
+            _connectivityGraceUntilUtc = DateTime.UtcNow.AddSeconds(60);
+            _consecutiveOfflineTicks = 0;
+            _offlineAlertSentForCurrentOutage = false;
+            Dispatcher.BeginInvoke(() =>
+            {
+                _watchdogTimer.Interval = TimeSpan.FromSeconds(4);
+                UpdateDrawerOverallHealth();
+            });
+        }
     }
 
     public void BringToForeground()
@@ -140,6 +167,7 @@ public partial class MainWindow : Window
         Topmost = true;
         Topmost = false;
         Focus();
+        UpdateDrawerOverallHealth();
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -213,6 +241,7 @@ public partial class MainWindow : Window
         _monitorTimer.Stop();
         _watchdogTimer.Stop();
         _driveTimer.Stop();
+        try { SystemEvents.PowerModeChanged -= SystemEvents_PowerModeChanged; } catch { }
         try { _malwareScanCts?.Cancel(); _clamManager.KillActiveProcesses(); } catch { }
         DisposeTrayIcon();
     }
@@ -242,26 +271,45 @@ public partial class MainWindow : Window
     {
         if (_startupInitStarted) return;
         _startupInitStarted = true;
-        ApplySettingsToUi();
-        ReposGrid.ItemsSource = _settings.Repositories;
-        RepoPresetCombo.ItemsSource = RepositoryManagerService.GetPublicRepositoryPresets().Select(p => p.Name).ToList();
-        if (RepoPresetCombo.Items.Count > 0) RepoPresetCombo.SelectedIndex = 0;
+        try
+        {
+            ApplySettingsToUi();
+            ReposGrid.ItemsSource = _settings.Repositories;
+            RepoPresetCombo.ItemsSource = RepositoryManagerService.GetPublicRepositoryPresets().Select(p => p.Name).ToList();
+            if (RepoPresetCombo.Items.Count > 0) RepoPresetCombo.SelectedIndex = 0;
 
-        _watchdogTimer.Start();
-        _driveTimer.Start();
-        RefreshScannerMetaUi();
+            // Poll faster while waiting for startup/boot VPN & network to settle; watchdog relaxes to 20s once green.
+            _watchdogTimer.Interval = TimeSpan.FromSeconds(4);
+            _watchdogTimer.Start();
+            _driveTimer.Start();
+            RefreshScannerMetaUi();
 
-        await Task.WhenAll(
-            RefreshHardwareAndStoreAsync(),
-            RefreshScheduledTaskStatusAsync(),
-            RefreshTelemetryAsync(),
-            RefreshPowerPlanAsync(initialLoad: true),
-            RefreshContextEntriesAsync(),
-            RefreshDrivesAsync(fromBackground: false),
-            RunBackgroundWatchdogTickAsync(initial: true));
+            await Task.WhenAll(
+                SafeStartupTaskAsync(RefreshHardwareAndStoreAsync, "Hardware"),
+                SafeStartupTaskAsync(RefreshScheduledTaskStatusAsync, "ScheduledTask"),
+                SafeStartupTaskAsync(RefreshTelemetryAsync, "Telemetry"),
+                SafeStartupTaskAsync(() => RefreshPowerPlanAsync(initialLoad: true), "PowerPlan"),
+                SafeStartupTaskAsync(RefreshContextEntriesAsync, "ContextGuard"),
+                SafeStartupTaskAsync(() => RefreshDrivesAsync(fromBackground: false), "Drives"),
+                SafeStartupTaskAsync(() => RunBackgroundWatchdogTickAsync(initial: true), "Watchdog"));
+        }
+        finally
+        {
+            _initialCheckDone = true;
+            UpdateDrawerOverallHealth();
+        }
+    }
 
-        _initialCheckDone = true;
-        UpdateDrawerOverallHealth();
+    private async Task SafeStartupTaskAsync(Func<Task> action, string label)
+    {
+        try
+        {
+            await action();
+        }
+        catch (Exception ex)
+        {
+            try { AppendLog($"[Startup:{label}] Error: {ex.Message}"); } catch { }
+        }
     }
 
     private void ApplySettingsToUi()
@@ -2317,8 +2365,21 @@ public partial class MainWindow : Window
         catch { }
     }
 
+    private bool IsInConnectivityGracePeriod(bool isOnline, PrivacyGuardStatus pg)
+    {
+        bool pgReady = !_settings.MonitorPrivacyGuard || (pg.IsProcessRunning && pg.IsTunnelUp);
+        if (isOnline && pgReady)
+        {
+            _connectivityGraceUntilUtc = DateTime.MinValue;
+            return false;
+        }
+        return DateTime.UtcNow < _connectivityGraceUntilUtc;
+    }
+
     private async Task RunBackgroundWatchdogTickAsync(bool initial = false)
     {
+        if (_isWatchdogRunning) return;
+        _isWatchdogRunning = true;
         try
         {
             var pg = await Task.Run(() => _pgMonitor.CheckStatus(_settings.PrivacyGuardExePath));
@@ -2326,16 +2387,36 @@ public partial class MainWindow : Window
             bool isOnline = await _netDiag.QuickInternetCheckAsync();
             var adapters = await Task.Run(() => _netDiag.GetAdapters(physicalOnly: false));
 
+            bool? previousOnlineState = _lastOnlineState;
+            _lastOnlineState = isOnline;
+
+            if (isOnline)
+            {
+                _consecutiveOfflineTicks = 0;
+                _offlineAlertSentForCurrentOutage = false;
+            }
+            else
+            {
+                _consecutiveOfflineTicks++;
+            }
+
+            bool inGrace = IsInConnectivityGracePeriod(isOnline, pg);
+
             Dispatcher.Invoke(() =>
             {
-                UpdatePrivacyGuardUi(pg);
-                UpdateNetworkSummaryUi(isOnline, adapters);
+                // Poll every 4s while waiting for boot/resume VPN & network; relax to 20s once settled.
+                var desiredInterval = inGrace ? TimeSpan.FromSeconds(4) : TimeSpan.FromSeconds(20);
+                if (_watchdogTimer.Interval != desiredInterval)
+                    _watchdogTimer.Interval = desiredInterval;
+
+                UpdatePrivacyGuardUi(pg, inGrace);
+                UpdateNetworkSummaryUi(isOnline, adapters, inGrace);
                 if (NetAdaptersGrid.ItemsSource == null || initial)
                     NetAdaptersGrid.ItemsSource = adapters;
                 UpdateDrawerOverallHealth();
             });
 
-            if (_settings.MonitorPrivacyGuard && !pg.IsProcessRunning &&
+            if (!inGrace && _settings.MonitorPrivacyGuard && !pg.IsProcessRunning &&
                 (DateTime.UtcNow - _lastPgAlertUtc).TotalMinutes >= 15)
             {
                 _lastPgAlertUtc = DateTime.UtcNow;
@@ -2343,27 +2424,66 @@ public partial class MainWindow : Window
                 if (!initial) ShowTrayBalloon("xPrivacyGuard Stopped", "xPrivacyGuard is not running. Open xSecurityCenter to relaunch it.", System.Windows.Forms.ToolTipIcon.Warning);
             }
 
-            if (_lastOnlineState == true && !isOnline && _settings.AutoRunNetworkDiagnosticsOnOffline)
+            if (isOnline && previousOnlineState != true)
             {
-                AppendLog("[Watchdog] Network went OFFLINE — auto-running offline diagnostics...");
-                var report = await _netDiag.RunOfflineDiagnosticsAsync(pg);
-                Dispatcher.Invoke(() => RenderNetworkDiagnosticReport(report));
-                ShowTrayBalloon("Network Offline — Diagnostics Ready", report.Headline, System.Windows.Forms.ToolTipIcon.Warning);
-            }
-            else if (initial)
-            {
+                // Came online (at startup or after recovery) — refresh diagnostics so no stale Offline report remains.
                 var report = await _netDiag.RunOfflineDiagnosticsAsync(pg);
                 Dispatcher.Invoke(() => RenderNetworkDiagnosticReport(report));
             }
+            else if (!isOnline && !inGrace && _settings.AutoRunNetworkDiagnosticsOnOffline)
+            {
+                // Debounce transient drops (e.g., VPN tunnel reconnecting) before alerting the user.
+                bool vpnReconnecting = _settings.MonitorPrivacyGuard && pg.IsProcessRunning && !pg.IsTunnelUp;
+                int requiredOfflineTicks = vpnReconnecting ? 3 : 2;
 
-            _lastOnlineState = isOnline;
+                if (_consecutiveOfflineTicks >= requiredOfflineTicks && !_offlineAlertSentForCurrentOutage)
+                {
+                    _offlineAlertSentForCurrentOutage = true;
+                    AppendLog("[Watchdog] Network confirmed OFFLINE — running offline diagnostics...");
+                    var report = await _netDiag.RunOfflineDiagnosticsAsync(pg);
+                    Dispatcher.Invoke(() => RenderNetworkDiagnosticReport(report));
+                    ShowTrayBalloon("Network Offline — Diagnostics Ready", report.Headline, System.Windows.Forms.ToolTipIcon.Warning);
+                }
+            }
+            else if (initial && !isOnline && inGrace)
+            {
+                Dispatcher.Invoke(() =>
+                {
+                    NetDiagLastRunText.Text = $"Waiting ({DateTime.Now:HH:mm:ss})";
+                    NetDiagHeadlineText.Text = "Starting Up — Waiting for VPN & Network";
+                    NetDiagRootCauseText.Text = "System is still starting up or xPrivacyGuard VPN is connecting. Diagnostics will update automatically once online.";
+                    NetDiagStepsText.Text = "No action needed while Windows and xPrivacyGuard finish initializing.";
+                    NetAdaptersGrid.ItemsSource = adapters;
+                    UpdateStaticRollbackUi();
+                });
+            }
         }
         catch { }
+        finally
+        {
+            _isWatchdogRunning = false;
+        }
     }
 
-    private void UpdatePrivacyGuardUi(PrivacyGuardStatus pg)
+    private void UpdatePrivacyGuardUi(PrivacyGuardStatus pg, bool inGrace = false)
     {
         var bc = new System.Windows.Media.BrushConverter();
+        bool startingGrace = inGrace && (!pg.IsProcessRunning || !pg.IsTunnelUp);
+
+        if (startingGrace)
+        {
+            DashPgBadge.Background = (System.Windows.Media.Brush)bc.ConvertFromString("#2B1B0E")!;
+            DashPgBadgeText.Text = "CONNECTING";
+            DashPgBadgeText.Foreground = (System.Windows.Media.Brush)bc.ConvertFromString("#FAAD3F")!;
+            DashPgTitle.Text = pg.IsProcessRunning ? "Connecting VPN Tunnel..." : "Waiting for xPrivacyGuard...";
+            DashPgDetail.Text = pg.IsProcessRunning
+                ? $"PID {pg.ProcessId} • Waiting for MASQUE tunnel to come up"
+                : "System starting up — waiting for xPrivacyGuard to launch";
+            DrawerPgStatusText.Text = "xPrivacyGuard: Connecting...";
+            DrawerPgStatusText.Foreground = (System.Windows.Media.Brush)bc.ConvertFromString("#FAAD3F")!;
+            return;
+        }
+
         DashPgBadge.Background = (System.Windows.Media.Brush)bc.ConvertFromString(pg.BadgeBg)!;
         DashPgBadgeText.Text = pg.BadgeText;
         DashPgBadgeText.Foreground = (System.Windows.Media.Brush)bc.ConvertFromString(pg.BadgeFg)!;
@@ -2379,10 +2499,25 @@ public partial class MainWindow : Window
         DrawerPgStatusText.Foreground = (System.Windows.Media.Brush)bc.ConvertFromString(pg.BadgeFg)!;
     }
 
-    private void UpdateNetworkSummaryUi(bool isOnline, List<NetworkAdapterSnapshot> adapters)
+    private void UpdateNetworkSummaryUi(bool isOnline, List<NetworkAdapterSnapshot> adapters, bool inGrace = false)
     {
         var bc = new System.Windows.Media.BrushConverter();
         var active = adapters.FirstOrDefault(a => a.AdapterKind is "Ethernet" or "Wi-Fi" && a.Status.Equals("Up", StringComparison.OrdinalIgnoreCase));
+
+        if (!isOnline && inGrace)
+        {
+            DashNetBadge.Background = (System.Windows.Media.Brush)bc.ConvertFromString("#2B1B0E")!;
+            DashNetBadgeText.Text = "CONNECTING";
+            DashNetBadgeText.Foreground = (System.Windows.Media.Brush)bc.ConvertFromString("#FAAD3F")!;
+            DashNetTitle.Text = "Waiting for Network / VPN...";
+            DashNetDetail.Text = active != null
+                ? $"{active.Name}: {active.IpAddress} ({active.ModeLabel}) • Waiting for VPN/internet"
+                : "Waiting for network adapter & VPN to finish connecting...";
+            DrawerNetStatusText.Text = "Network: Connecting...";
+            DrawerNetStatusText.Foreground = (System.Windows.Media.Brush)bc.ConvertFromString("#FAAD3F")!;
+            return;
+        }
+
         DashNetBadge.Background = (System.Windows.Media.Brush)bc.ConvertFromString(isOnline ? "#0E2918" : "#331417")!;
         DashNetBadgeText.Text = isOnline ? "ONLINE" : "OFFLINE";
         DashNetBadgeText.Foreground = (System.Windows.Media.Brush)bc.ConvertFromString(isOnline ? "#22C55E" : "#EF4444")!;
@@ -2409,24 +2544,35 @@ public partial class MainWindow : Window
         bool pgStopped = _settings.MonitorPrivacyGuard && !_lastPgStatus.IsProcessRunning;
         bool pgDisconnected = _settings.MonitorPrivacyGuard && _lastPgStatus.IsProcessRunning && !_lastPgStatus.IsTunnelUp;
         bool netOffline = _lastOnlineState == false;
+        bool inGrace = IsInConnectivityGracePeriod(_lastOnlineState == true, _lastPgStatus);
+
+        // During boot/startup/resume grace, don't escalate VPN/network startup as red issues.
+        // Outside grace, debounce transient single-tick offline blips before turning red.
+        bool vpnReconnecting = _settings.MonitorPrivacyGuard && _lastPgStatus.IsProcessRunning && !_lastPgStatus.IsTunnelUp;
+        bool confirmedOffline = netOffline && !inGrace && _consecutiveOfflineTicks >= (vpnReconnecting ? 3 : 2);
+        bool waitingForConnectivity = inGrace && (pgStopped || pgDisconnected || netOffline || _lastOnlineState == null);
+
         var failingDrives = _physicalDrives.Where(d => !d.IsVirtualDisk && d.Prediction.Severity >= FailureSeverity.Warning30Days).ToList();
         var hotDrives = _physicalDrives.Where(d => !d.IsVirtualDisk && d.TemperatureC.HasValue && d.TemperatureC.Value >= _settings.DriveTempWarningThresholdC).ToList();
 
-        if (pgStopped)
+        if (!inGrace)
         {
-            issues.Add("xPrivacyGuard is NOT running.");
-            if (string.IsNullOrEmpty(_primaryResolveAction)) _primaryResolveAction = "launch_pg";
-        }
-        else if (pgDisconnected)
-        {
-            issues.Add("xPrivacyGuard is running, but its VPN tunnel is disconnected.");
-            if (string.IsNullOrEmpty(_primaryResolveAction)) _primaryResolveAction = "launch_pg";
-        }
+            if (pgStopped)
+            {
+                issues.Add("xPrivacyGuard is NOT running.");
+                if (string.IsNullOrEmpty(_primaryResolveAction)) _primaryResolveAction = "launch_pg";
+            }
+            else if (pgDisconnected)
+            {
+                issues.Add("xPrivacyGuard is running, but its VPN tunnel is disconnected.");
+                if (string.IsNullOrEmpty(_primaryResolveAction)) _primaryResolveAction = "launch_pg";
+            }
 
-        if (netOffline)
-        {
-            issues.Add("Internet / network appears OFFLINE.");
-            if (string.IsNullOrEmpty(_primaryResolveAction)) _primaryResolveAction = "net_diag";
+            if (confirmedOffline)
+            {
+                issues.Add("Internet / network appears OFFLINE.");
+                if (string.IsNullOrEmpty(_primaryResolveAction)) _primaryResolveAction = "net_diag";
+            }
         }
 
         if (failingDrives.Count > 0)
@@ -2446,11 +2592,11 @@ public partial class MainWindow : Window
             if (string.IsNullOrEmpty(_primaryResolveAction)) _primaryResolveAction = "open_quarantine";
         }
 
-        bool isWorking = !_initialCheckDone || _isBusy || _isMalwareScanning || _isResolvingIssue;
+        bool isWorking = !_initialCheckDone || _isBusy || _isMalwareScanning || _isResolvingIssue || (waitingForConnectivity && issues.Count == 0);
 
         if (isWorking)
         {
-            // ORANGE: Starting up / Scanning / Resolving
+            // ORANGE: Starting up / Waiting for VPN & network / Scanning / Resolving
             BrandIconImage.Source = BrandOrangePng;
             BrandIconBorder.BorderBrush = (System.Windows.Media.Brush)bc.ConvertFromString("#8CF38020")!;
             Icon = WindowOrangeIco;
@@ -2459,19 +2605,29 @@ public partial class MainWindow : Window
                 _trayIcon.Icon = _trayIconOrange;
                 _trayIcon.Text = !_initialCheckDone
                     ? "xSecurityCenter — Starting up..."
-                    : "xSecurityCenter — Working / Resolving...";
+                    : waitingForConnectivity
+                        ? "xSecurityCenter — Waiting for VPN & network..."
+                        : "xSecurityCenter — Working / Resolving...";
             }
             DrawerStatusDot.Fill = (System.Windows.Media.Brush)bc.ConvertFromString("#F38020")!;
-            DrawerStatusText.Text = !_initialCheckDone ? "Starting..." : "Resolving...";
+            DrawerStatusText.Text = !_initialCheckDone
+                ? "Starting..."
+                : waitingForConnectivity ? "Connecting..." : "Resolving...";
 
             IssuesBanner.Visibility = Visibility.Visible;
             IssuesBanner.Background = (System.Windows.Media.Brush)bc.ConvertFromString("#2B1B0E")!;
             IssuesBanner.BorderBrush = (System.Windows.Media.Brush)bc.ConvertFromString("#F38020")!;
-            IssuesBannerTitle.Text = !_initialCheckDone ? "STARTING UP — CHECKING SECURITY POSTURE" : "ACTIVE OPERATION IN PROGRESS";
+            IssuesBannerTitle.Text = !_initialCheckDone
+                ? "STARTING UP — CHECKING SECURITY POSTURE"
+                : waitingForConnectivity
+                    ? "STARTING UP — WAITING FOR VPN & NETWORK"
+                    : "ACTIVE OPERATION IN PROGRESS";
             IssuesBannerTitle.Foreground = (System.Windows.Media.Brush)bc.ConvertFromString("#FAAD3F")!;
             IssuesBannerDetail.Text = issues.Count > 0
                 ? string.Join("  •  ", issues)
-                : "Running security checks and background telemetry...";
+                : waitingForConnectivity
+                    ? "Waiting for xPrivacyGuard VPN and internet connectivity to settle..."
+                    : "Running security checks and background telemetry...";
             BtnResolvePrimary.Visibility = Visibility.Collapsed;
         }
         else if (issues.Count > 0)

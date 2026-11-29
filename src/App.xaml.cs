@@ -85,8 +85,10 @@ public partial class App : System.Windows.Application
         {
             win.ShowInTaskbar = false;
             win.Visibility = Visibility.Hidden;
-            // Hidden window never raises Loaded; kick off initial checks so the tray goes green.
-            _ = win.RunStartupInitAsync();
+            // Hidden window never raises Loaded; schedule initial checks on the WPF dispatcher once the loop starts.
+            _ = Dispatcher.BeginInvoke(
+                System.Windows.Threading.DispatcherPriority.Background,
+                new Action(() => _ = win.RunStartupInitAsync()));
         }
     }
 
