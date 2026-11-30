@@ -58,6 +58,16 @@ public partial class App : System.Windows.Application
 
         _showWindowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowWindowEventName);
 
+        EventManager.RegisterClassHandler(
+            typeof(FrameworkElement),
+            UIElement.GotKeyboardFocusEvent,
+            new System.Windows.Input.KeyboardFocusChangedEventHandler((s, _) =>
+            {
+                if (s is FrameworkElement fe && fe.FocusVisualStyle != null)
+                    fe.FocusVisualStyle = null;
+            }),
+            handledEventsToo: true);
+
         base.OnStartup(e);
         var win = new MainWindow(startMinimized: startSilent);
         MainWindow = win;

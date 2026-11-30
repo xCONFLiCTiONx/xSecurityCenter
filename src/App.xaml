@@ -58,6 +58,19 @@
     <SolidColorBrush x:Key="{x:Static SystemColors.ControlBrushKey}" Color="#1A1A1E"/>
     <SolidColorBrush x:Key="{x:Static SystemColors.ControlTextBrushKey}" Color="#F4F4F5"/>
 
+    <!-- Suppress WPF's default dotted keyboard focus adorner globally (including on Alt / Alt+Tab) -->
+    <Style x:Key="{x:Static SystemParameters.FocusVisualStyleKey}" TargetType="Control">
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate/>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ScrollViewer">
+      <Setter Property="Focusable" Value="False"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+    </Style>
+
     <Style TargetType="{x:Type Window}">
       <Setter Property="Background" Value="{StaticResource AppBackground}"/>
       <Setter Property="Foreground" Value="{StaticResource AppText}"/>
