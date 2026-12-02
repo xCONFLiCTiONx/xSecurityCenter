@@ -1,8 +1,11 @@
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.Net;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
 using xDriverUpdater.Models;
@@ -15,7 +18,12 @@ namespace xDriverUpdater.Services;
 /// </summary>
 public sealed class DriverStoreAndInstallService
 {
-    private static readonly HttpClient Http = new()
+    private const int MaxHttpsRedirects = 10;
+
+    private static readonly HttpClient Http = new(new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false
+    })
     {
         Timeout = TimeSpan.FromMinutes(15)
     };
@@ -315,6 +323,11 @@ exit $code
         // Browser-only portal link
         if (candidate.InstallerType.Equals("page", StringComparison.OrdinalIgnoreCase))
         {
+            if (!TryValidateHttpsUrl(candidate.DownloadUrl, out _, out var pageUrlError))
+            {
+                log?.Invoke($"[Security] {pageUrlError}");
+                return (false, false, pageUrlError);
+            }
             OpenUrl(candidate.DownloadUrl);
             log?.Invoke($"[Open] Opened official vendor download page: {candidate.DownloadUrl}");
             return (true, false, "Opened official vendor download page in your browser.");
@@ -338,8 +351,8 @@ exit $code
 
         // Resolve Microsoft Update Catalog direct .cab URL on demand
         var effectiveUrl = candidate.DownloadUrl;
-        var effectiveType = candidate.InstallerType;
-        if (candidate.InstallerType.Equals("ms-catalog-cab", StringComparison.OrdinalIgnoreCase))
+        var effectiveType = (candidate.InstallerType ?? "").Trim().ToLowerInvariant();
+        if (effectiveType == "ms-catalog-cab")
         {
             log?.Invoke($"[MS Catalog] Resolving direct WHQL .cab download URL for {candidate.CatalogUpdateGuid}...");
             var catalogSvc = new MicrosoftCatalogService();
@@ -350,30 +363,51 @@ exit $code
             effectiveType = "cab";
         }
 
-        // Download from URL
-        if (string.IsNullOrWhiteSpace(effectiveUrl))
-            return (false, false, "No download URL provided for this package.");
+        // Enforce HTTPS-only for all remote downloads
+        if (!TryValidateHttpsUrl(effectiveUrl, out var validatedDownloadUri, out var urlError))
+        {
+            log?.Invoke($"[Security] {urlError}");
+            return (false, false, urlError);
+        }
 
         Directory.CreateDirectory(settings.DownloadCacheDirectory);
-        var fileName = InferFileName(effectiveUrl, effectiveType);
+        var fileName = InferFileName(validatedDownloadUri!.AbsoluteUri, effectiveType);
         var localPath = Path.Combine(settings.DownloadCacheDirectory, $"{SanitizeFileName(candidate.Vendor)}-{SanitizeFileName(candidate.Version)}-{fileName}");
 
-        log?.Invoke($"[Download] Downloading {candidate.Title} (v{candidate.Version}) from {effectiveUrl}...");
-        await DownloadFileWithProgressAsync(effectiveUrl, localPath, progress, ct);
+        log?.Invoke($"[Download] Downloading {candidate.Title} (v{candidate.Version}) from {validatedDownloadUri.AbsoluteUri}...");
+        try
+        {
+            await DownloadFileWithProgressAsync(validatedDownloadUri.AbsoluteUri, localPath, progress, ct);
+        }
+        catch (InvalidOperationException ex)
+        {
+            log?.Invoke($"[Security] {ex.Message}");
+            return (false, false, ex.Message);
+        }
         log?.Invoke($"[Download] Saved to {localPath}");
 
-        // Optional SHA-256 verification
+        // SHA-256 checksum verification (mandatory failure if provided and invalid/mismatched)
+        bool sha256Verified = false;
         if (!string.IsNullOrWhiteSpace(candidate.Sha256))
         {
-            log?.Invoke("[Verify] Verifying SHA-256 checksum...");
-            var actual = await ComputeSha256Async(localPath, ct);
-            if (!actual.Equals(candidate.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
+            if (!TryNormalizeSha256(candidate.Sha256, out var expectedSha256))
             {
-                File.Delete(localPath);
-                var err = $"SHA-256 mismatch! Expected {candidate.Sha256}, got {actual}. File deleted for safety.";
+                TryDeleteFile(localPath);
+                var err = $"Invalid expected SHA-256 checksum format ('{candidate.Sha256.Trim()}'). File deleted for safety.";
                 log?.Invoke($"[Verify] {err}");
                 return (false, false, err);
             }
+
+            log?.Invoke("[Verify] Verifying SHA-256 checksum...");
+            var actual = await ComputeSha256Async(localPath, ct);
+            if (!actual.Equals(expectedSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                TryDeleteFile(localPath);
+                var err = $"SHA-256 mismatch! Expected {expectedSha256}, got {actual}. File deleted for safety.";
+                log?.Invoke($"[Verify] {err}");
+                return (false, false, err);
+            }
+            sha256Verified = true;
             log?.Invoke("[Verify] SHA-256 verified OK.");
         }
 
@@ -385,6 +419,29 @@ exit $code
 
         if (effectiveType is "exe" or "msi")
         {
+            var expectedExt = effectiveType == "msi" ? ".msi" : ".exe";
+            if (!Path.GetExtension(localPath).Equals(expectedExt, StringComparison.OrdinalIgnoreCase))
+            {
+                TryDeleteFile(localPath);
+                var extErr = $"Blocked installer execution: expected a {expectedExt} file for installer type '{effectiveType}'. File deleted for safety.";
+                log?.Invoke($"[Verify] {extErr}");
+                return (false, false, extErr);
+            }
+
+            if (!sha256Verified)
+            {
+                log?.Invoke("[Verify] No SHA-256 checksum provided; verifying Windows Authenticode signature before elevated execution...");
+                var (sigValid, _, sigDetails) = VerifyAuthenticodeSignature(localPath);
+                if (!sigValid)
+                {
+                    TryDeleteFile(localPath);
+                    var err = $"Blocked unsigned/untrusted {effectiveType.ToUpperInvariant()} installer: no SHA-256 checksum was provided and {sigDetails} File deleted for safety.";
+                    log?.Invoke($"[Verify] {err}");
+                    return (false, false, err);
+                }
+                log?.Invoke($"[Verify] {sigDetails}");
+            }
+
             var effectiveArgs = candidate.SilentArgs;
             if (silentMode && effectiveType == "msi" && string.IsNullOrWhiteSpace(effectiveArgs))
                 effectiveArgs = "/qn /norestart";
@@ -626,36 +683,288 @@ exit $code
         return (false, false, $"pnputil exited with code {exitCode}: {trimmed}");
     }
 
+    public static bool TryValidateHttpsUrl(string? url, out Uri? validatedUri, out string error)
+    {
+        validatedUri = null;
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            error = "No download URL provided for this package.";
+            return false;
+        }
+
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri))
+        {
+            error = $"Blocked invalid download URL: '{url.Trim()}'.";
+            return false;
+        }
+
+        if (!uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            error = $"Blocked non-HTTPS URL ('{uri.Scheme}://'). Only https:// URLs are permitted.";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(uri.Host))
+        {
+            error = $"Blocked invalid HTTPS URL (missing host): '{url.Trim()}'.";
+            return false;
+        }
+
+        validatedUri = uri;
+        error = string.Empty;
+        return true;
+    }
+
     public static void OpenUrl(string url)
     {
-        if (string.IsNullOrWhiteSpace(url)) return;
+        if (!TryValidateHttpsUrl(url, out var uri, out _)) return;
         try
         {
-            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(uri!.AbsoluteUri) { UseShellExecute = true });
         }
         catch { }
     }
 
     private static async Task DownloadFileWithProgressAsync(string url, string destPath, IProgress<double>? progress, CancellationToken ct)
     {
-        using var resp = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
-        resp.EnsureSuccessStatusCode();
-        var total = resp.Content.Headers.ContentLength ?? -1L;
+        if (!TryValidateHttpsUrl(url, out var currentUri, out var initialErr))
+            throw new InvalidOperationException(initialErr);
 
-        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-        await using var fs = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true);
-
-        var buffer = new byte[81920];
-        long readTotal = 0;
-        int read;
-        while ((read = await stream.ReadAsync(buffer, ct)) > 0)
+        HttpResponseMessage? resp = null;
+        try
         {
-            await fs.WriteAsync(buffer.AsMemory(0, read), ct);
-            readTotal += read;
-            if (total > 0)
-                progress?.Report((double)readTotal / total * 100.0);
+            for (int redirectCount = 0; redirectCount <= MaxHttpsRedirects; redirectCount++)
+            {
+                resp = await Http.GetAsync(currentUri!, HttpCompletionOption.ResponseHeadersRead, ct);
+
+                if (resp.StatusCode is HttpStatusCode.MovedPermanently
+                    or HttpStatusCode.Found
+                    or HttpStatusCode.SeeOther
+                    or HttpStatusCode.TemporaryRedirect
+                    or HttpStatusCode.PermanentRedirect)
+                {
+                    var location = resp.Headers.Location;
+                    resp.Dispose();
+                    resp = null;
+
+                    if (location == null)
+                        throw new InvalidOperationException("Download redirect response missing Location header.");
+
+                    var nextUri = location.IsAbsoluteUri ? location : new Uri(currentUri!, location);
+                    if (!TryValidateHttpsUrl(nextUri.AbsoluteUri, out var validatedNext, out var redirectErr))
+                        throw new InvalidOperationException($"Redirect blocked: {redirectErr}");
+
+                    if (redirectCount == MaxHttpsRedirects)
+                        throw new InvalidOperationException($"Download exceeded maximum HTTPS redirect limit ({MaxHttpsRedirects}).");
+
+                    currentUri = validatedNext;
+                    continue;
+                }
+
+                break;
+            }
+
+            if (resp == null)
+                throw new InvalidOperationException("Download failed without an HTTP response.");
+
+            resp.EnsureSuccessStatusCode();
+            if (resp.RequestMessage?.RequestUri is { } finalUri &&
+                !finalUri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"Blocked non-HTTPS final URL ('{finalUri.Scheme}://'). Only https:// URLs are permitted.");
+            }
+
+            var total = resp.Content.Headers.ContentLength ?? -1L;
+
+            try
+            {
+                await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+                await using var fs = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true);
+
+                var buffer = new byte[81920];
+                long readTotal = 0;
+                int read;
+                while ((read = await stream.ReadAsync(buffer, ct)) > 0)
+                {
+                    await fs.WriteAsync(buffer.AsMemory(0, read), ct);
+                    readTotal += read;
+                    if (total > 0)
+                        progress?.Report((double)readTotal / total * 100.0);
+                }
+                progress?.Report(100.0);
+            }
+            catch
+            {
+                TryDeleteFile(destPath);
+                throw;
+            }
         }
-        progress?.Report(100.0);
+        finally
+        {
+            resp?.Dispose();
+        }
+    }
+
+    private static bool TryNormalizeSha256(string? expectedSha256, out string normalized)
+    {
+        normalized = string.Empty;
+        if (string.IsNullOrWhiteSpace(expectedSha256))
+            return false;
+
+        var trimmed = expectedSha256.Trim();
+        if (trimmed.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+            trimmed = trimmed["sha256:".Length..].Trim();
+
+        if (!Regex.IsMatch(trimmed, "^[0-9a-fA-F]{64}$"))
+            return false;
+
+        normalized = trimmed.ToLowerInvariant();
+        return true;
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch { }
+    }
+
+    public static (bool IsValid, string Signer, string Details) VerifyAuthenticodeSignature(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            return (false, "", "File does not exist for Authenticode verification.");
+
+        const uint WTD_UI_NONE = 2;
+        const uint WTD_REVOKE_WHOLECHAIN = 1;
+        const uint WTD_CHOICE_FILE = 1;
+        const uint WTD_STATEACTION_VERIFY = 1;
+        const uint WTD_STATEACTION_CLOSE = 2;
+        const uint WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT = 0x00000080;
+        const uint WTD_UICONTEXT_EXECUTE = 0;
+
+        var actionGuid = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+        var invalidHwnd = new IntPtr(-1);
+
+        IntPtr filePathPtr = IntPtr.Zero;
+        IntPtr fileInfoPtr = IntPtr.Zero;
+        WINTRUST_DATA winTrustData = default;
+        bool stateOpen = false;
+
+        try
+        {
+            filePathPtr = Marshal.StringToCoTaskMemUni(filePath);
+            var fileInfo = new WINTRUST_FILE_INFO
+            {
+                cbStruct = (uint)Marshal.SizeOf<WINTRUST_FILE_INFO>(),
+                pcwszFilePath = filePathPtr,
+                hFile = IntPtr.Zero,
+                pgKnownSubject = IntPtr.Zero
+            };
+
+            fileInfoPtr = Marshal.AllocCoTaskMem(Marshal.SizeOf<WINTRUST_FILE_INFO>());
+            Marshal.StructureToPtr(fileInfo, fileInfoPtr, false);
+
+            winTrustData = new WINTRUST_DATA
+            {
+                cbStruct = (uint)Marshal.SizeOf<WINTRUST_DATA>(),
+                pPolicyCallbackData = IntPtr.Zero,
+                pSIPClientData = IntPtr.Zero,
+                dwUIChoice = WTD_UI_NONE,
+                fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN,
+                dwUnionChoice = WTD_CHOICE_FILE,
+                pFile = fileInfoPtr,
+                dwStateAction = WTD_STATEACTION_VERIFY,
+                hWVTStateData = IntPtr.Zero,
+                pwszURLReference = IntPtr.Zero,
+                dwProvFlags = WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+                dwUIContext = WTD_UICONTEXT_EXECUTE,
+                pSignatureSettings = IntPtr.Zero
+            };
+
+            stateOpen = true;
+            uint status = WinVerifyTrust(invalidHwnd, ref actionGuid, ref winTrustData);
+
+            if (status == 0)
+            {
+                string signer = "";
+                try
+                {
+                    using var cert = new X509Certificate2(filePath);
+                    signer = cert.Subject;
+                }
+                catch { }
+
+                var details = string.IsNullOrWhiteSpace(signer)
+                    ? "Authenticode signature verified via Windows WinVerifyTrust."
+                    : $"Authenticode signature verified ({signer}).";
+                return (true, signer, details);
+            }
+
+            var reason = status switch
+            {
+                0x800B0100 => "no Authenticode digital signature is present (TRUST_E_NOSIGNATURE)",
+                0x80096010 => "Authenticode digest mismatch — file may be tampered or corrupted (TRUST_E_BAD_DIGEST)",
+                0x800B0109 => "signing certificate chains to an untrusted root (CERT_E_UNTRUSTEDROOT)",
+                0x800B0101 => "signing certificate is expired (CERT_E_EXPIRED)",
+                0x800B010C => "signing certificate has been revoked (CERT_E_REVOKED)",
+                0x800B0111 => "signer or certificate is explicitly distrusted (TRUST_E_EXPLICIT_DISTRUST)",
+                0x800B0004 => "subject is not trusted for the specified action (TRUST_E_SUBJECT_NOT_TRUSTED)",
+                0x80092026 => "blocked by system cryptographic security policy (CRYPT_E_SECURITY_SETTINGS)",
+                _ => $"WinVerifyTrust failed with status 0x{status:X8}"
+            };
+
+            return (false, "", $"Authenticode verification failed: {reason}.");
+        }
+        finally
+        {
+            if (stateOpen)
+            {
+                try
+                {
+                    winTrustData.dwStateAction = WTD_STATEACTION_CLOSE;
+                    WinVerifyTrust(invalidHwnd, ref actionGuid, ref winTrustData);
+                }
+                catch { }
+            }
+
+            if (fileInfoPtr != IntPtr.Zero)
+                Marshal.FreeCoTaskMem(fileInfoPtr);
+            if (filePathPtr != IntPtr.Zero)
+                Marshal.FreeCoTaskMem(filePathPtr);
+        }
+    }
+
+    [DllImport("wintrust.dll", ExactSpelling = true, SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern uint WinVerifyTrust(IntPtr hwnd, ref Guid pgActionID, ref WINTRUST_DATA pWVTData);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WINTRUST_FILE_INFO
+    {
+        public uint cbStruct;
+        public IntPtr pcwszFilePath;
+        public IntPtr hFile;
+        public IntPtr pgKnownSubject;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WINTRUST_DATA
+    {
+        public uint cbStruct;
+        public IntPtr pPolicyCallbackData;
+        public IntPtr pSIPClientData;
+        public uint dwUIChoice;
+        public uint fdwRevocationChecks;
+        public uint dwUnionChoice;
+        public IntPtr pFile;
+        public uint dwStateAction;
+        public IntPtr hWVTStateData;
+        public IntPtr pwszURLReference;
+        public uint dwProvFlags;
+        public uint dwUIContext;
+        public IntPtr pSignatureSettings;
     }
 
     private static async Task<string> ComputeSha256Async(string filePath, CancellationToken ct)
@@ -668,16 +977,30 @@ exit $code
 
     private static string InferFileName(string url, string installerType)
     {
+        var normalizedType = (installerType ?? "").Trim().ToLowerInvariant();
+        string? requiredExt = normalizedType switch
+        {
+            "cab" => ".cab",
+            "exe" => ".exe",
+            "msi" => ".msi",
+            "inf-zip" => ".zip",
+            _ => null
+        };
+
         try
         {
             var uri = new Uri(url);
             var seg = Path.GetFileName(uri.LocalPath);
             if (!string.IsNullOrWhiteSpace(seg) && seg.Contains('.'))
-                return SanitizeFileName(seg);
+            {
+                var sanitized = SanitizeFileName(seg);
+                if (requiredExt == null || sanitized.EndsWith(requiredExt, StringComparison.OrdinalIgnoreCase))
+                    return sanitized;
+            }
         }
         catch { }
 
-        return installerType switch
+        return normalizedType switch
         {
             "cab" => "driver.cab",
             "exe" => "installer.exe",
