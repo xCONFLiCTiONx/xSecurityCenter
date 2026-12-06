@@ -306,19 +306,45 @@ namespace xScanner.Core.ScanEngine
                     string scanResult = "Clean";
                     if (clamRes.IsThreat)
                     {
-                        threats++;
-                        scanResult = "Threat";
-                        logMsg = $"[THREAT] Threat detected: {clamRes.ThreatName} in {file}";
-                        _database.InsertDetection(new DetectionRecord
-                        {
-                            FilePath = file,
-                            ThreatName = clamRes.ThreatName,
-                            StaticAnalysisStatus = isPeSuspicious ? "Suspicious" : "Normal",
-                            ActionTaken = "Quarantined"
-                        });
+                        // Cryptographically verify Windows Authenticode signature before trusting a ClamAV hit
+                        // (prevents notorious ClamAV false positives like Win.Trojan.Virut-306 on Microsoft Office DLLs)
+                        var auth = AuthenticodeVerifier.Verify(file);
+                        bool inProtectedSystemDir = IsProtectedSystemOrProgramPath(file);
 
-                        _quarantineManager.QuarantineFile(file, clamRes.ThreatName);
-                        threatsToEscalate.Add((file, clamRes.ThreatName));
+                        if (auth.IsTrustedMicrosoft)
+                        {
+                            scanResult = "Clean";
+                            logMsg = $"[FALSE POSITIVE SUPPRESSED] ClamAV matched '{clamRes.ThreatName}' on validly Microsoft-signed file (not quarantined): {file} | Signer: {auth.SignerName}";
+                        }
+                        else if (auth.IsValid && inProtectedSystemDir)
+                        {
+                            suspicious++;
+                            scanResult = "Suspicious";
+                            logMsg = $"[SIGNED FILE REVIEW] ClamAV matched '{clamRes.ThreatName}' on validly signed program file (not auto-quarantined): {file} | Signer: {auth.SignerName}";
+                            _database.InsertDetection(new DetectionRecord
+                            {
+                                FilePath = file,
+                                ThreatName = clamRes.ThreatName,
+                                StaticAnalysisStatus = "ValidSignature",
+                                ActionTaken = "Logged (Valid Signature - Not Quarantined)"
+                            });
+                        }
+                        else
+                        {
+                            threats++;
+                            scanResult = "Threat";
+                            logMsg = $"[THREAT] Threat detected: {clamRes.ThreatName} in {file}";
+                            _database.InsertDetection(new DetectionRecord
+                            {
+                                FilePath = file,
+                                ThreatName = clamRes.ThreatName,
+                                StaticAnalysisStatus = isPeSuspicious ? "Suspicious" : "Normal",
+                                ActionTaken = "Quarantined"
+                            });
+
+                            _quarantineManager.QuarantineFile(file, clamRes.ThreatName);
+                            threatsToEscalate.Add((file, clamRes.ThreatName));
+                        }
                     }
                     else if (isPeSuspicious && peResult != null)
                     {
@@ -425,6 +451,26 @@ namespace xScanner.Core.ScanEngine
                              $"Threats: {threats}\n" +
                              $"Suspicious PE: {suspicious}"
             });
+        }
+
+        private static bool IsProtectedSystemOrProgramPath(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath)) return false;
+
+            string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            string progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string progFilesX86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+
+            static bool IsUnder(string path, string root)
+            {
+                if (string.IsNullOrEmpty(root)) return false;
+                string norm = root.TrimEnd('\\', '/') + "\\";
+                return path.StartsWith(norm, StringComparison.OrdinalIgnoreCase);
+            }
+
+            return IsUnder(filePath, windowsDir) ||
+                   IsUnder(filePath, progFiles) ||
+                   IsUnder(filePath, progFilesX86);
         }
 
         private void RecordStoppedScan(

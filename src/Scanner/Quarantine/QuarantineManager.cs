@@ -24,6 +24,13 @@ namespace xScanner.Quarantine
             {
                 if (!File.Exists(originalPath)) return false;
 
+                // Never recursively quarantine files already inside any QuarantineStore directory
+                if (originalPath.Contains("\\QuarantineStore\\", StringComparison.OrdinalIgnoreCase) ||
+                    originalPath.StartsWith(_quarantineDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
                 string fileName = Path.GetFileName(originalPath);
                 string uniqueName = $"{Guid.NewGuid():N}_{fileName}";
                 string quarantinePath = Path.Combine(_quarantineDir, uniqueName);
@@ -50,11 +57,27 @@ namespace xScanner.Quarantine
             }
         }
 
+        private string? ResolveQuarantineFilePath(string quarantinePath)
+        {
+            if (!string.IsNullOrWhiteSpace(quarantinePath) && File.Exists(quarantinePath))
+                return quarantinePath;
+
+            if (!string.IsNullOrWhiteSpace(quarantinePath))
+            {
+                string fallback = Path.Combine(_quarantineDir, Path.GetFileName(quarantinePath));
+                if (File.Exists(fallback))
+                    return fallback;
+            }
+
+            return null;
+        }
+
         public bool RestoreFile(long quarantineId, string originalPath, string quarantinePath)
         {
             try
             {
-                if (!File.Exists(quarantinePath)) return false;
+                string? resolvedPath = ResolveQuarantineFilePath(quarantinePath);
+                if (resolvedPath == null) return false;
 
                 string? targetDir = Path.GetDirectoryName(originalPath);
                 if (!string.IsNullOrEmpty(targetDir))
@@ -62,7 +85,7 @@ namespace xScanner.Quarantine
                     Directory.CreateDirectory(targetDir);
                 }
 
-                File.Move(quarantinePath, originalPath, true);
+                File.Move(resolvedPath, originalPath, true);
                 _database.UpdateQuarantineStatus(quarantineId, "Restored");
                 _database.AddExclusion(originalPath);
                 return true;
@@ -77,9 +100,10 @@ namespace xScanner.Quarantine
         {
             try
             {
-                if (File.Exists(quarantinePath))
+                string? resolvedPath = ResolveQuarantineFilePath(quarantinePath);
+                if (resolvedPath != null && File.Exists(resolvedPath))
                 {
-                    File.Delete(quarantinePath);
+                    File.Delete(resolvedPath);
                 }
                 _database.UpdateQuarantineStatus(quarantineId, "Deleted");
                 return true;

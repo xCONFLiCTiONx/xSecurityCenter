@@ -177,16 +177,38 @@ namespace xScanner.Core.FileSystem
 
         private static readonly string AppDataScannerDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "xPrograms", "xSecurityCenter", "Scanner");
+
+        private static readonly string LegacyAppDataScannerDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "xScanner");
 
         private static readonly string EngineDir = Path.Combine(
             AppDomain.CurrentDomain.BaseDirectory,
             "Engines");
 
+        private static bool IsPathUnderDirectory(string path, string dir)
+        {
+            if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(dir)) return false;
+            string normalizedDir = dir.TrimEnd('\\', '/');
+            if (string.Equals(path.TrimEnd('\\', '/'), normalizedDir, StringComparison.OrdinalIgnoreCase))
+                return true;
+            return path.StartsWith(normalizedDir + "\\", StringComparison.OrdinalIgnoreCase) ||
+                   path.StartsWith(normalizedDir + "/", StringComparison.OrdinalIgnoreCase);
+        }
+
         private static bool IsExcluded(string path, List<string>? exclusions)
         {
-            if (path.StartsWith(AppDataScannerDir, StringComparison.OrdinalIgnoreCase) ||
-                path.StartsWith(EngineDir, StringComparison.OrdinalIgnoreCase))
+            if (IsPathUnderDirectory(path, AppDataScannerDir) ||
+                IsPathUnderDirectory(path, LegacyAppDataScannerDir) ||
+                IsPathUnderDirectory(path, EngineDir))
+            {
+                return true;
+            }
+
+            // Never scan QuarantineStore directories anywhere on disk (including backup/snapshot drives)
+            if (path.Contains("\\QuarantineStore\\", StringComparison.OrdinalIgnoreCase) ||
+                path.EndsWith("\\QuarantineStore", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -195,8 +217,7 @@ namespace xScanner.Core.FileSystem
             foreach (var excl in exclusions)
             {
                 if (string.IsNullOrEmpty(excl)) continue;
-                if (path.StartsWith(excl, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(path, excl, StringComparison.OrdinalIgnoreCase))
+                if (IsPathUnderDirectory(path, excl))
                     return true;
             }
             return false;

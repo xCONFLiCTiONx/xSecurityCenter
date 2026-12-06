@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading.Tasks;
+using xScanner.Analysis;
 using xScanner.Database;
 using xScanner.Database.Models;
 using xScanner.Engines.ClamAV;
@@ -42,11 +43,14 @@ namespace xScanner.Core.ScanEscalation
                     {
                         if (res.IsThreat)
                         {
+                            var auth = AuthenticodeVerifier.Verify(file);
+                            if (auth.IsTrustedMicrosoft) return;
+
                             _database.InsertDetection(new DetectionRecord
                             {
                                 FilePath = file,
                                 ThreatName = res.ThreatName,
-                                StaticAnalysisStatus = "Suspicious",
+                                StaticAnalysisStatus = auth.IsValid ? "ValidSignature" : "Suspicious",
                                 ActionTaken = "Detected via Escalation"
                             });
                         }
