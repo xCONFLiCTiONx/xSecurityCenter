@@ -25,7 +25,7 @@ $exeName       = "xSecurityCenter.exe"
 $version       = "3.1.0"
 $appId         = "E7C3A914-5B2D-4F8A-9C1E-6D4B8A2F7E05"
 $description   = "All-in-One Windows Security, Privacy, Network, Drive, Driver, Power Plan and Context Menu Suite"
-$installDir    = Join-Path $env:LOCALAPPDATA "xPrograms\$folderName"
+$installDir    = Join-Path $env:ProgramFiles $folderName
 $sourceDir     = Join-Path $repoRoot "src\bin\Release\net8.0-windows"
 $repoIcon      = Join-Path $repoRoot "src\icon.ico"
 
@@ -82,12 +82,11 @@ $issLines = @(
     "AppUpdatesURL={#AppURL}",
     "AppContact={#AppContact}",
     "AppComments={#AppDescription}",
-    "DefaultDirName={localappdata}\xPrograms\{#AppFolderName}",
-"UsePreviousAppDir=no",
+    "DefaultDirName={autopf}\{#AppFolderName}",
+    "UsePreviousAppDir=no",
     "DefaultGroupName=xPrograms",
     "DisableProgramGroupPage=yes",
-    "PrivilegesRequired=lowest",
-    "PrivilegesRequiredOverridesAllowed=dialog commandline",
+    "PrivilegesRequired=admin",
     "ArchitecturesAllowed=x64compatible",
     "ArchitecturesInstallIn64BitMode=x64compatible",
     "WizardStyle=modern",
@@ -112,17 +111,20 @@ $issLines = @(
     "[Files]",
     "Source: `"{#SourcePath}\*`"; DestDir: `"{app}`"; Excludes: `"unins*.*,*.pdb,Backups\*,Downloads\*,settings.json`"; Flags: ignoreversion recursesubdirs createallsubdirs",
     "",
+    "[InstallDelete]",
+    "Type: files; Name: `"{userprograms}\{#AppName}.lnk`"",
+    "",
     "[Icons]",
-    "Name: `"{userprograms}\{#AppName}`"; Filename: `"{app}\{#AppExeName}`"; WorkingDir: `"{app}`"; Comment: `"{#AppDescription}`"",
-    "Name: `"{userdesktop}\{#AppName}`"; Filename: `"{app}\{#AppExeName}`"; WorkingDir: `"{app}`"; Comment: `"{#AppDescription}`"; Tasks: desktopicon",
+    "Name: `"{commonprograms}\{#AppName}`"; Filename: `"{app}\{#AppExeName}`"; WorkingDir: `"{app}`"; Comment: `"{#AppDescription}`"",
+    "Name: `"{commondesktop}\{#AppName}`"; Filename: `"{app}\{#AppExeName}`"; WorkingDir: `"{app}`"; Comment: `"{#AppDescription}`"; Tasks: desktopicon",
     "",
     "[Registry]",
-    "Root: HKCU; Subkey: `"Software\xPrograms\{#AppFolderName}`"; ValueType: string; ValueName: `"DisplayName`"; ValueData: `"{#AppName}`"; Flags: uninsdeletekey",
-    "Root: HKCU; Subkey: `"Software\xPrograms\{#AppFolderName}`"; ValueType: string; ValueName: `"InstallDir`"; ValueData: `"{app}`"; Flags: uninsdeletekey",
-    "Root: HKCU; Subkey: `"Software\xPrograms\{#AppFolderName}`"; ValueType: string; ValueName: `"ExecutablePath`"; ValueData: `"{app}\{#AppExeName}`"; Flags: uninsdeletekey",
-    "Root: HKCU; Subkey: `"Software\xPrograms\{#AppFolderName}`"; ValueType: string; ValueName: `"Version`"; ValueData: `"{#AppVersion}`"; Flags: uninsdeletekey",
-    "Root: HKCU; Subkey: `"Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExeName}`"; ValueType: string; ValueName: `"`"; ValueData: `"{app}\{#AppExeName}`"; Flags: uninsdeletekey",
-    "Root: HKCU; Subkey: `"Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExeName}`"; ValueType: string; ValueName: `"Path`"; ValueData: `"{app}`"; Flags: uninsdeletekey",
+    "Root: HKLM; Subkey: `"Software\xPrograms\{#AppFolderName}`"; ValueType: string; ValueName: `"DisplayName`"; ValueData: `"{#AppName}`"; Flags: uninsdeletekey",
+    "Root: HKLM; Subkey: `"Software\xPrograms\{#AppFolderName}`"; ValueType: string; ValueName: `"InstallDir`"; ValueData: `"{app}`"; Flags: uninsdeletekey",
+    "Root: HKLM; Subkey: `"Software\xPrograms\{#AppFolderName}`"; ValueType: string; ValueName: `"ExecutablePath`"; ValueData: `"{app}\{#AppExeName}`"; Flags: uninsdeletekey",
+    "Root: HKLM; Subkey: `"Software\xPrograms\{#AppFolderName}`"; ValueType: string; ValueName: `"Version`"; ValueData: `"{#AppVersion}`"; Flags: uninsdeletekey",
+    "Root: HKLM; Subkey: `"Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExeName}`"; ValueType: string; ValueName: `"`"; ValueData: `"{app}\{#AppExeName}`"; Flags: uninsdeletekey",
+    "Root: HKLM; Subkey: `"Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExeName}`"; ValueType: string; ValueName: `"Path`"; ValueData: `"{app}`"; Flags: uninsdeletekey",
     "",
     "[Run]",
     "Filename: `"{app}\{#AppExeName}`"; Description: `"{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}`"; Flags: nowait postinstall skipifsilent shellexec",
@@ -199,7 +201,7 @@ if ($Install) {
         $wasRunning | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 400
     }
-    $p = Start-Process -FilePath $finalExe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-" -Wait -PassThru
+    $p = Start-Process -FilePath $finalExe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-" -Verb RunAs -Wait -PassThru
     if ($p.ExitCode -ne 0) {
         throw "Silent install failed with exit code $($p.ExitCode)"
     }
